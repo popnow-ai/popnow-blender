@@ -22,6 +22,7 @@ estimate = local estimate); job.mode == "account" tells the UI to show them as c
 from __future__ import annotations
 
 import os
+import random
 import threading
 import time
 from typing import Any, Callable
@@ -153,6 +154,7 @@ class AccountJobRunner(threading.Thread):
         sleep: Callable[[float], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         poll_limit_s: float = 3 * 3600,
+        poll_wait_seconds: int = 15,
     ):
         super().__init__(daemon=True, name=f"popnow-{job.id}")
         self.client = client
@@ -166,6 +168,7 @@ class AccountJobRunner(threading.Thread):
         self._sleep_fn = sleep
         self._clock = clock
         self.poll_limit_s = poll_limit_s
+        self.poll_wait_seconds = max(0, int(poll_wait_seconds))
         self.tool = ""
         self.args: dict = {}
         self._last: ToolResult | None = None
@@ -358,7 +361,8 @@ class AccountJobRunner(threading.Thread):
         last: ToolResult | None = self._last
         while True:
             if last is None:
-                last = self.client.get_job(job.task_id, 0)
+                # 优先使用服务端长轮询（wait_seconds=15），大幅降低客户端轮询放大倍数。
+                last = self.client.get_job(job.task_id, self.poll_wait_seconds)
                 if last.is_error and not last.structured:
                     raise AccountError(last.text or "PopNow could not find this creation.")
             data = last.structured
@@ -374,9 +378,10 @@ class AccountJobRunner(threading.Thread):
             if elapsed > self.poll_limit_s:
                 self._set(state="stopped", status="Still running on PopNow after a long time. Resume later to fetch it.")
                 return
-            if self._wait(interval):
+            jitter = 0.85 + 0.30 * random.random()
+            if self._wait(interval * jitter):
                 raise InterruptedError()
-            interval = 2.0 if elapsed < 20 else (4.0 if elapsed < 120 else 6.0)
+            interval = 2.0 if elapsed < 20 else (3.0 if elapsed < 120 else 5.0)
             last = None
         if status != "succeeded":
             reason = last.text.split("\n", 1)[0] if last.text else "Generation failed."

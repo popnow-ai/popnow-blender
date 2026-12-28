@@ -12,11 +12,15 @@ Contract (see https://popnow.ai/docs and https://popnow.ai/docs/openapi):
 
 from __future__ import annotations
 
+import http.client
 import json
 import mimetypes
 import os
+import queue
+import select
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -139,31 +143,220 @@ def key_looks_valid(key: str) -> bool:
     return key.startswith("sk-") and len(key) >= 20 and " " not in key
 
 
+def _socket_is_stale(sock: socket.socket | None) -> bool:
+    """Return True if an idle keep-alive socket is already closed or readable (server FIN/RST or unexpected data)."""
+    if sock is None:
+        return True
+    try:
+        if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+            return True
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        return bool(readable or errored)
+    except (OSError, ValueError):
+        return True
+
+
+def _is_idempotent_request(method: str, headers: dict[str, str], idempotent: bool | None) -> bool:
+    if idempotent is not None:
+        return bool(idempotent)
+    if method.upper() in ("GET", "HEAD", "PUT", "DELETE", "OPTIONS"):
+        return True
+    return any(k.lower() == "idempotency-key" for k in headers)
+
+
+class _KeepAlivePool:
+    """Bounded per-origin HTTP/1.1 keep-alive connection pool (standard library only, thread-safe)."""
+
+    def __init__(self, *, max_per_origin: int = 8, max_idle_s: float = 45.0) -> None:
+        self._max_per_origin = max(1, int(max_per_origin))
+        self._max_idle_s = float(max_idle_s)
+        self._lock = threading.Lock()
+        self._pools: dict[tuple[str, str, int | None], queue.LifoQueue] = {}
+
+    def _bucket(self, key: tuple[str, str, int | None]) -> queue.LifoQueue:
+        with self._lock:
+            b = self._pools.get(key)
+            if b is None:
+                b = queue.LifoQueue(maxsize=self._max_per_origin)
+                self._pools[key] = b
+            return b
+
+    @staticmethod
+    def _create(key: tuple[str, str, int | None], timeout: float, context: ssl.SSLContext) -> http.client.HTTPConnection:
+        scheme, host, port = key
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def acquire(self, key: tuple[str, str, int | None], timeout: float, context: ssl.SSLContext) -> tuple[http.client.HTTPConnection, bool]:
+        bucket = self._bucket(key)
+        now = time.monotonic()
+        while True:
+            try:
+                conn, ts = bucket.get_nowait()
+            except queue.Empty:
+                return self._create(key, timeout, context), False
+            if now - ts > self._max_idle_s or conn.sock is None or _socket_is_stale(conn.sock):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            conn.timeout = timeout
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            return conn, True
+
+    def release(self, key: tuple[str, str, int | None], conn: http.client.HTTPConnection, *, reusable: bool) -> None:
+        if not reusable or conn.sock is None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        try:
+            self._bucket(key).put_nowait((conn, time.monotonic()))
+        except queue.Full:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._pools.values())
+            self._pools.clear()
+        for bucket in buckets:
+            while True:
+                try:
+                    conn, _ = bucket.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close_all()
+        except Exception:
+            pass
+
+
 @dataclass
 class Transport:
     """The layer that actually sends requests; replaced by a fake in unit tests. Returns (status, headers, body)"""
 
     timeout: float = 60.0
     context: ssl.SSLContext = field(default_factory=_ssl_context)
+    _pool: _KeepAlivePool = field(default_factory=_KeepAlivePool, repr=False, compare=False)
 
-    def _open(self, req: urllib.request.Request):
+    def _open(self, req: urllib.request.Request, timeout: float | None = None):
         """Local addresses (a local backend during development) bypass the system proxy: with a proxy running, 127.0.0.1 would be forwarded to it and return 502"""
+        t = self.timeout if timeout is None else timeout
         host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
         if host in ("127.0.0.1", "localhost", "::1"):
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=self.context))
-            return opener.open(req, timeout=self.timeout)
-        return urllib.request.urlopen(req, timeout=self.timeout, context=self.context)
+            return opener.open(req, timeout=t)
+        return urllib.request.urlopen(req, timeout=t, context=self.context)
 
-    def send(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, dict[str, str], bytes]:
+    @staticmethod
+    def _can_use_direct_pool(parsed: urllib.parse.ParseResult) -> bool:
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return True
+        proxies = urllib.request.getproxies()
+        if not proxies:
+            return True
+        if parsed.scheme not in proxies and "all" not in proxies:
+            return True
+        try:
+            return bool(urllib.request.proxy_bypass(parsed.netloc))
+        except Exception:
+            return False
+
+    def _send_pooled(
+        self,
+        method: str,
+        parsed: urllib.parse.ParseResult,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+        *,
+        idempotent: bool | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        key = (parsed.scheme, parsed.hostname or "", parsed.port)
+        target = parsed.path or "/"
+        if parsed.query:
+            target += "?" + parsed.query
+        req_headers = dict(headers)
+        if not any(k.lower() == "connection" for k in req_headers):
+            req_headers["Connection"] = "keep-alive"
+        allow_replay = _is_idempotent_request(method, req_headers, idempotent)
+
+        conn, reused = self._pool.acquire(key, timeout, self.context)
+        try:
+            try:
+                conn.request(method, target, body=body, headers=req_headers)
+                resp = conn.getresponse()
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                # 严格遵守 RFC 9112 §9.8：非幂等请求（如无 Idempotency-Key 的付费 POST）断链绝不静默重放，防止双扣
+                if not (reused and allow_replay):
+                    raise
+                conn = self._pool._create(key, timeout, self.context)
+                conn.request(method, target, body=body, headers=req_headers)
+                resp = conn.getresponse()
+            raw = resp.read()
+            rh = {k.lower(): v for k, v in resp.getheaders()}
+            reusable = (not resp.will_close) and resp.isclosed()
+            self._pool.release(key, conn, reusable=reusable)
+            return resp.status, rh, raw
+        except (socket.timeout, TimeoutError, ConnectionError, ssl.SSLError, http.client.HTTPException, OSError) as e:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            raise NetworkError(str(e)) from e
+
+    def send(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        *,
+        timeout: float | None = None,
+        idempotent: bool | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        t = self.timeout if timeout is None else timeout
+        parsed = urllib.parse.urlparse(url)
+        if self._can_use_direct_pool(parsed):
+            return self._send_pooled(method, parsed, headers, body, t, idempotent=idempotent)
         req = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
-            with self._open(req) as r:
+            with self._open(req, timeout=t) as r:
                 return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
         except urllib.error.HTTPError as e:
             return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read() or b""
         except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, ssl.SSLError) as e:
             reason = getattr(e, "reason", e)
             raise NetworkError(str(reason)) from e
+
+    def close(self) -> None:
+        self._pool.close_all()
 
     def download(self, url: str, dest: str, on_progress: Callable[[int, int], None] | None = None, should_stop: Callable[[], bool] | None = None) -> int:
         """Stream a signed output URL to dest (write .part first, rename when complete); sends no auth header"""
@@ -239,7 +432,10 @@ class PopNowClient:
         attempt = 0
         while True:
             try:
-                status, rh, raw = self.transport.send(method, self._url(path, query), h, payload)
+                try:
+                    status, rh, raw = self.transport.send(method, self._url(path, query), h, payload, idempotent=safe_to_retry)
+                except TypeError:
+                    status, rh, raw = self.transport.send(method, self._url(path, query), h, payload)
             except NetworkError:
                 if safe_to_retry and attempt < retries:
                     attempt += 1

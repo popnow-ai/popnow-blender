@@ -25,7 +25,7 @@ sys.path.insert(0, HERE)
 
 from popnow.core import account as A  # noqa: E402
 from popnow.core.account_jobs import AccountJobRunner, tool_call  # noqa: E402
-from popnow.core.client import NetworkError  # noqa: E402
+from popnow.core.client import NetworkError, Transport  # noqa: E402
 from popnow.core.jobs import Job, MediaFile  # noqa: E402
 
 import fake_server  # noqa: E402
@@ -241,6 +241,215 @@ class McpTests(AccountCase):
         req = next(x for x in self.state.mcp_calls if x.get("name") == "request_upload")
         self.assertEqual(req["args"]["kinds"], ["image"])
         self.assertEqual(req["args"]["max_files"], 2)
+
+    def test_keep_alive_reuses_connection_and_retries_429_503_for_readonly_only(self):
+        store = self.sign_in()
+        # 1) 持久 Keep-Alive 复用：多次 balance 共用同一 Transport 连接池
+        c = self.client(store)
+        self.assertEqual(c.balance()["credits"], 12000)
+        self.assertEqual(c.balance()["credits"], 12000)
+        self.assertGreaterEqual(len(c.http.transport._pool._pools), 1)
+
+        # 2) 只读工具遇 429/503 有界抖动重试，付费生成工具遇 503 绝不重试
+        sleeps: list[float] = []
+        calls = {"n": 0}
+
+        class FlakyTransport:
+            context = None
+
+            def send(self, method, url, headers, body, *, timeout=None):
+                calls["n"] += 1
+                msg = json.loads(body.decode("utf-8"))
+                rid = msg.get("id")
+                name = (msg.get("params") or {}).get("name")
+                if msg.get("method") == "initialize":
+                    return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-06-18"}}).encode()
+                if msg.get("method") == "notifications/initialized":
+                    return 202, {}, b""
+                if name == "check_balance" and calls["n"] == 3:
+                    return 429, {"retry-after": "1"}, b"{}"
+                if name == "check_balance":
+                    return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [], "structuredContent": {"credits": 999}}}).encode()
+                return 503, {}, b"{}"
+
+        c2 = A.AccountClient(store, http=A.Http(FlakyTransport()), sleep=sleeps.append, rand=lambda: 0.5)
+        self.assertEqual(c2.balance()["credits"], 999)
+        self.assertEqual(len(sleeps), 1)
+
+        before = calls["n"]
+        with self.assertRaises(A.AccountError):
+            c2.call_tool("create_image", {"prompt": "cube", "max_credits": 48})
+        self.assertEqual(calls["n"], before + 1, "paid create_image must not retry on 503")
+
+    def test_account_job_runner_uses_long_poll_wait_seconds_15(self):
+        store = self.sign_in()
+        c = self.client(store)
+        try:
+            job = Job(
+                workflow="texture",
+                model="",
+                label="Auto",
+                prompt="red brick",
+                user_prompt="red brick",
+                options={},
+                media=[],
+                out_dir=os.path.join(self.tmp, "out"),
+                mode="account",
+            )
+            r = AccountJobRunner(c, job, lambda _j: None, auto_confirm_below_credits=100, sleep=lambda _s: time.sleep(0.005))
+            r.start()
+            r.join(10)
+            self.assertEqual(job.state, "succeeded", job.status)
+            polls = [x for x in self.state.mcp_calls if x.get("name") == "get_job"]
+            self.assertTrue(polls)
+            self.assertTrue(all(x["args"].get("wait_seconds") == 15 for x in polls), polls)
+        finally:
+            c.close()
+
+    def test_concurrent_first_initialize_waits_for_session_id(self):
+        store = self.sign_in()
+        init_count = 0
+        tool_sessions: list[str] = []
+        lock = threading.Lock()
+
+        class SlowInitTransport:
+            context = None
+
+            def send(self, method, url, headers, body, *, timeout=None, idempotent=None):
+                nonlocal init_count
+                msg = json.loads(body.decode("utf-8"))
+                rid = msg.get("id")
+                if msg.get("method") == "initialize":
+                    time.sleep(0.05)
+                    with lock:
+                        init_count += 1
+                    return (
+                        200,
+                        {"content-type": "application/json", "mcp-session-id": "sess-concurrent-1"},
+                        json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-06-18"}}).encode(),
+                    )
+                if msg.get("method") == "notifications/initialized":
+                    time.sleep(0.03)
+                    return 202, {}, b""
+                with lock:
+                    tool_sessions.append(headers.get("Mcp-Session-Id", ""))
+                return (
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [], "structuredContent": {"credits": 777}}}).encode(),
+                )
+
+        c = A.AccountClient(store, http=A.Http(SlowInitTransport()))
+        results: list[int] = []
+        errors: list[Exception] = []
+
+        def worker():
+            try:
+                results.append(c.balance()["credits"])
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [777, 777, 777, 777])
+        self.assertEqual(init_count, 1)
+        self.assertEqual(tool_sessions, ["sess-concurrent-1"] * 4)
+
+    def test_pooled_keep_alive_never_replays_paid_post_on_midflight_drop_and_evicts_stale_idle(self):
+        import http.server
+
+        drop_next = {"flag": False}
+        received: list[str] = []
+        server_sockets: list = []
+
+        class DropHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n) if n else b"{}"
+                msg = json.loads(raw.decode("utf-8"))
+                method = msg.get("method")
+                name = (msg.get("params") or {}).get("name") or method
+                received.append(name)
+                if drop_next["flag"]:
+                    drop_next["flag"] = False
+                    # 已收到完整请求体但在回响应头前断开连接（模拟服务端已冻结积分后断链）
+                    self.close_connection = True
+                    return
+                rid = msg.get("id")
+                if method == "initialize":
+                    body = json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-06-18"}}).encode()
+                    self.send_response(200)
+                elif method == "notifications/initialized":
+                    body = b""
+                    self.send_response(202)
+                else:
+                    body = json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [], "structuredContent": {"credits": 500, "job_id": "j1"}}}).encode()
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+        class TrackingServer(http.server.ThreadingHTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                server_sockets.append(sock)
+                return sock, addr
+
+        srv = TrackingServer(("127.0.0.1", 0), DropHandler)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            mcp = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+            store = A.SessionStore(os.path.join(self.tmp, "drop.json"))
+            store.set(A.Session(issuer=mcp, mcp_url=mcp, token_endpoint=mcp, client_id="c1", access_token="tok"))
+            c = A.AccountClient(store, http=A.Http(Transport(timeout=5.0)))
+            try:
+                # 预热连接池（initialize + notifications/initialized + check_balance）
+                self.assertEqual(c.balance()["credits"], 500)
+
+                # 1) 付费创建工具在复用连接上遇发包后断链：绝不静默重放（服务端只收到 1 次 create_image）
+                received.clear()
+                drop_next["flag"] = True
+                with self.assertRaises(NetworkError):
+                    c.call_tool("create_image", {"prompt": "cube", "max_credits": 48})
+                self.assertEqual(received, ["create_image"], "paid POST must NEVER replay on mid-flight disconnect")
+
+                # 2) 只读工具 check_balance 复用连接后遇断链：允许透明重连成功
+                self.assertEqual(c.balance()["credits"], 500)  # 建立新复用连接
+                received.clear()
+                drop_next["flag"] = True
+                self.assertEqual(c.balance()["credits"], 500)
+                self.assertEqual(received, ["check_balance", "check_balance"])
+
+                # 3) 空闲池连接被服务端发送 FIN 关闭后，select 预检会先丢弃再建新连接，付费请求仍一次成功
+                import socket as _sock
+                try:
+                    server_sockets[-1].shutdown(_sock.SHUT_RDWR)
+                except OSError:
+                    pass
+                server_sockets[-1].close()
+                time.sleep(0.05)
+                received.clear()
+                res = c.call_tool("create_image", {"prompt": "sphere", "max_credits": 48})
+                self.assertEqual(res.structured.get("job_id"), "j1")
+                self.assertEqual(received, ["create_image"])
+            finally:
+                c.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class RunnerTests(AccountCase):

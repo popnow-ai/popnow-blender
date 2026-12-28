@@ -24,7 +24,7 @@ from ..core.money import credits_to_usd, first_usd, usd_text
 
 # Add-on package name (bl_ext.<repo>.popnow as an extension, popnow for a legacy install): the preferences bl_idname must equal it
 ADDON_ID = __package__.rsplit(".", 1)[0]
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 JOBS: dict[str, Job] = {}
 RUNNERS: dict[str, "JobRunner | AccountJobRunner"] = {}
@@ -37,6 +37,8 @@ LOGIN: dict[str, Any] = {}
 _login_stop = threading.Event()
 _login_attempt = 0
 _store: "account.SessionStore | None" = None
+_account_client: "account.AccountClient | None" = None
+_account_client_lock = threading.Lock()
 _history_loaded = False
 _apply_job: Callable[[Job], None] | None = None
 
@@ -107,7 +109,18 @@ def mode() -> str:
 
 
 def account_client() -> account.AccountClient:
-    return account.AccountClient(account_store(), http=account.Http(user_agent=user_agent()), client_version=VERSION)
+    """复用单例 AccountClient 与其 Keep-Alive 连接池，避免每次查余额或建任务重复 MCP initialize 与 TLS 握手。"""
+    global _account_client
+    store = account_store()
+    old_client = None
+    with _account_client_lock:
+        if _account_client is None or _account_client.store is not store:
+            old_client = _account_client
+            _account_client = account.AccountClient(store, http=account.Http(user_agent=user_agent()), client_version=VERSION)
+        current = _account_client
+    if old_client is not None:
+        old_client.close()
+    return current
 
 
 def auto_confirm_credits() -> int:
@@ -160,7 +173,13 @@ def cancel_sign_in() -> None:
 
 def sign_out() -> None:
     """Forget the session right away; tell PopNow to revoke the tokens in the background (best effort)"""
+    global _account_client
     session = account_store().clear()
+    with _account_client_lock:
+        old_client = _account_client
+        _account_client = None
+    if old_client is not None:
+        old_client.close()
     BALANCE.clear()
     LOGIN.clear()
     if session is None or not online_allowed():

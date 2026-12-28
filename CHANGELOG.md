@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-28
+
+### Improved
+
+- Reuse HTTP/HTTPS keep-alive connections for both API-key and account (MCP) modes, reducing per-poll latency and handshake overhead.
+- Use 15-second MCP long-polling (`wait_seconds=15`) in account mode with bounded retries on `429`/`503` for read-only calls only.
+- Guard pooled connection replay on non-idempotent paid POST requests and evict stale idle connections safely.
+- Fix a thread-safety race during concurrent `AccountClient` initialization and `MCP-Session-Id` handshake.
+
 ## [0.4.0] - 2026-11-21
 
 Sign in with a PopNow account and pay with credits, the same balance as on popnow.ai. API-key mode stays as it was.

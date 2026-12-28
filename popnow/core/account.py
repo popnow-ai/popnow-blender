@@ -23,6 +23,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import secrets
 import tempfile
 import threading
@@ -202,19 +203,44 @@ class SessionStore:
 
 
 class Http:
-    """JSON and form requests over the add-on's Transport (certifi roots via client._ssl_context, no proxy for 127.0.0.1)"""
+    """JSON and form requests over the add-on's Transport (certifi roots via client._ssl_context, keep-alive pool, no proxy for 127.0.0.1)"""
 
-    def __init__(self, transport: Transport | None = None, user_agent: str = "PopNow-Blender") -> None:
+    def __init__(self, transport: Transport | None = None, user_agent: str = "PopNow-Blender", *, timeout_s: float | None = None) -> None:
         self.transport = transport or Transport(timeout=REQUEST_TIMEOUT_S)
         self.user_agent = user_agent
+        self._timeout_s = timeout_s
 
     def with_timeout(self, seconds: float) -> "Http":
-        t = Transport(timeout=seconds, context=self.transport.context)
-        return Http(t, self.user_agent)
+        # 复用同一个 Transport 连接池，仅覆盖本次请求超时，避免每次调用重连 TLS。
+        return Http(self.transport, self.user_agent, timeout_s=seconds)
 
-    def send(self, method: str, url: str, headers: dict[str, str] | None = None, body: bytes | None = None) -> tuple[int, dict[str, str], bytes]:
+    def send(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        *,
+        timeout: float | None = None,
+        idempotent: bool | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
         h = {"User-Agent": self.user_agent}
         h.update(headers or {})
+        effective = self._timeout_s if timeout is None else timeout
+        kw: dict[str, Any] = {}
+        if effective is not None:
+            kw["timeout"] = effective
+        if idempotent is not None:
+            kw["idempotent"] = idempotent
+        if kw:
+            try:
+                return self.transport.send(method, url, h, body, **kw)
+            except TypeError:
+                if "timeout" in kw and "idempotent" in kw:
+                    try:
+                        return self.transport.send(method, url, h, body, timeout=kw["timeout"])
+                    except TypeError:
+                        pass
         return self.transport.send(method, url, h, body)
 
     def get_json(self, url: str) -> dict:
@@ -566,19 +592,51 @@ def read_reply(headers: dict[str, str], raw: bytes, want_id: int) -> dict:
     return result if isinstance(result, dict) else {}
 
 
-class AccountClient:
-    """A small Streamable HTTP MCP client. One per task or background call; the session lives in the shared SessionStore"""
+_READONLY_MCP_TOOLS = frozenset({"check_balance", "estimate_cost", "get_job", "get_upload"})
+_MCP_TRANSIENT_RETRIES = 2
 
-    def __init__(self, store: SessionStore, *, http: Http | None = None, client_version: str = "0", now: Callable[[], float] = time.time) -> None:
+
+def _retry_after_seconds(headers: dict[str, str]) -> float | None:
+    raw = headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+class AccountClient:
+    """Shared Streamable HTTP MCP client reusing a persistent keep-alive Transport; thread-safe across balance and tasks"""
+
+    def __init__(
+        self,
+        store: SessionStore,
+        *,
+        http: Http | None = None,
+        client_version: str = "0",
+        now: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        rand: Callable[[], float] = random.random,
+    ) -> None:
         self.store = store
         self.http = http or Http()
         self.client_version = client_version
         self._now = now
+        self._sleep = sleep
+        self._rand = rand
         self._initialized = False
         self._session_id = ""
         self._protocol = PROTOCOL_VERSION
         self._next_id = 1
         self._lock = threading.Lock()
+        self._init_lock = threading.Lock()
+
+    def close(self) -> None:
+        close_fn = getattr(self.http.transport, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     @property
     def mcp_url(self) -> str:
@@ -593,13 +651,15 @@ class AccountClient:
             raise SignInRequired()
         return s
 
-    def _post(self, body: dict, timeout_s: float) -> tuple[dict[str, str], bytes]:
+    def _post(self, body: dict, timeout_s: float, *, retryable: bool = False) -> tuple[dict[str, str], bytes]:
         s = self._session()
         if s.expires_at is not None and s.expires_at - EXPIRY_MARGIN_S < self._now() and s.refresh_token:
             s = self.store.renew(s.access_token, self.http, self._now)
         http = self.http.with_timeout(timeout_s)
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
-        for attempt in (0, 1):
+        refreshed = False
+        transient_attempt = 0
+        while True:
             h = {
                 "Authorization": f"Bearer {s.access_token}",
                 "Content-Type": "application/json",
@@ -608,12 +668,23 @@ class AccountClient:
             }
             if self._session_id:
                 h["Mcp-Session-Id"] = self._session_id
-            status, rh, raw = http.send("POST", s.mcp_url, h, payload)
-            if status == 401 and attempt == 0:
+            status, rh, raw = http.send("POST", s.mcp_url, h, payload, idempotent=retryable)
+            if status == 401 and not refreshed:
+                refreshed = True
                 s = self.store.renew(s.access_token, self.http, self._now)
                 continue
             if status == 401:
                 raise SignInRequired("Your PopNow sign-in expired. Sign in again.")
+            if retryable and status in (429, 503) and transient_attempt < _MCP_TRANSIENT_RETRIES:
+                transient_attempt += 1
+                base = _retry_after_seconds(rh)
+                if base is None:
+                    base = min(10.0, 1.5 * (2 ** (transient_attempt - 1)))
+                else:
+                    base = min(15.0, base)
+                jitter = 0.85 + 0.30 * self._rand()
+                self._sleep(max(0.1, base * jitter))
+                continue
             if status == 429:
                 raise AccountError("Too many requests right now. Wait a moment and try again.")
             if status >= 500:
@@ -624,40 +695,48 @@ class AccountClient:
             if sid:
                 self._session_id = sid
             return rh, raw
-        raise SignInRequired()
 
-    def _request(self, method: str, params: dict, timeout_s: float = REQUEST_TIMEOUT_S) -> dict:
+    def _request(self, method: str, params: dict, timeout_s: float = REQUEST_TIMEOUT_S, *, retryable: bool = False) -> dict:
         if not self._initialized and method != "initialize":
             self._initialize()
         with self._lock:
             rid = self._next_id
             self._next_id += 1
-        rh, raw = self._post({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, timeout_s)
+        rh, raw = self._post({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, timeout_s, retryable=retryable)
         return read_reply(rh, raw, rid)
 
     def _initialize(self) -> None:
-        self._initialized = True
-        try:
-            res = self._request("initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "popnow-blender", "version": self.client_version}})
+        with self._init_lock:
+            if self._initialized:
+                return
+            # 仅在 initialize 与 notifications/initialized 均完成并拿到 Mcp-Session-Id 后再置位，防止并发线程跳过锁提前发 tools/call
+            res = self._request(
+                "initialize",
+                {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "popnow-blender", "version": self.client_version}},
+                retryable=True,
+            )
             if isinstance(res.get("protocolVersion"), str) and res["protocolVersion"]:
                 self._protocol = res["protocolVersion"]
-            self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, REQUEST_TIMEOUT_S)
-        except BaseException:
-            self._initialized = False
-            raise
+            self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, REQUEST_TIMEOUT_S, retryable=True)
+            self._initialized = True
 
     def list_tools(self) -> list[dict]:
         tools: list[dict] = []
         cursor = ""
         while True:
-            res = self._request("tools/list", {"cursor": cursor} if cursor else {})
+            res = self._request("tools/list", {"cursor": cursor} if cursor else {}, retryable=True)
             tools.extend(t for t in res.get("tools") or [] if isinstance(t, dict))
             cursor = res.get("nextCursor") if isinstance(res.get("nextCursor"), str) else ""
             if not cursor:
                 return tools
 
     def call_tool(self, name: str, arguments: dict, timeout_s: float = TOOL_TIMEOUT_S) -> ToolResult:
-        res = self._request("tools/call", {"name": name, "arguments": arguments}, timeout_s)
+        res = self._request(
+            "tools/call",
+            {"name": name, "arguments": arguments},
+            timeout_s,
+            retryable=name in _READONLY_MCP_TOOLS,
+        )
         content = res.get("content") if isinstance(res.get("content"), list) else []
         structured = res.get("structuredContent") if isinstance(res.get("structuredContent"), dict) else {}
         return ToolResult(content, structured, bool(res.get("isError")))

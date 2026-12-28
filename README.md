@@ -35,7 +35,7 @@ Block out a scene with grey shapes, frame it with your camera, and PopNow paints
    ```bash
    git clone https://github.com/popnow-ai/popnow-blender.git
    cd popnow-blender
-   python3 scripts/build_zip.py   # writes dist/popnow-blender-0.4.0.zip
+   python3 scripts/build_zip.py   # writes dist/popnow-blender-0.4.1.zip
    ```
 
 2. **Install it in Blender 4.2 or newer.** Drag the zip into the Blender window, or open **Edit > Preferences > Get Extensions**, click the menu in the top right, choose **Install from Disk** and pick the zip. Allow online access when Blender asks; the add-on needs it to send renders and download results.
